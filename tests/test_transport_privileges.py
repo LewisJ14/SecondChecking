@@ -1,8 +1,10 @@
 """SC21 tests: local TLS fixtures and mocked elevation, never real maintenance."""
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 import sys
@@ -139,6 +141,8 @@ class MaintenanceBoundaryTests(unittest.TestCase):
             (25, 'module_setup', 'machine module directory'),
             (26, 'module_import', 'could not load'),
             (27, 'update_install', 'could not complete'),
+            (28, 'update_scan', 'could not check'),
+            (29, 'update_download', 'could not download'),
         ):
             with self.subTest(stage=stage):
                 handle = Mock()
@@ -153,6 +157,24 @@ class MaintenanceBoundaryTests(unittest.TestCase):
                 self.assertEqual(log.call_args.kwargs['exit_code'], code)
                 handle.Close.assert_called_once()
 
+    def test_update_progress_accepts_current_run_and_orders_reports(self):
+        callback = Mock()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            receiver.bind(('127.0.0.1', 0))
+            receiver.setblocking(False)
+            progress = maintenance._UpdateProgressReceiver(receiver, callback)
+            packet = dict(token=progress.token, sequence=2, phase='install',
+                          title='Security Update (KB1234567)', percent=47,
+                          completed=2, total=4, reboot=False)
+            for fields in (dict(token='another-run'), dict(percent=125), {},
+                           dict(sequence=1, percent=20)):
+                sender.sendto(json.dumps(dict(packet, **fields)).encode(),
+                              ('127.0.0.1', progress.port))
+            progress.receive()
+        callback.assert_called_once_with(maintenance.WindowsUpdateProgress(
+            'install', 'Security Update (KB1234567)', 47, 2, 4, False))
+
     def test_gui_expected_outcomes_are_clear_and_reset_busy_state(self):
         with patch.dict(sys.modules, {'wmi': Mock()}):
             import app_controller
@@ -161,6 +183,7 @@ class MaintenanceBoundaryTests(unittest.TestCase):
              'Windows Update cancelled', True),
             (maintenance.MaintenanceError('Could not download PSWindowsUpdate.'),
              'Windows Update', False),
+            (None, None, False),
         ):
             controller = app_controller.AppController.__new__(app_controller.AppController)
             controller._require_operator = Mock(return_value=True)
@@ -173,14 +196,31 @@ class MaintenanceBoundaryTests(unittest.TestCase):
                 thread = Mock()
                 thread.start.side_effect = kwargs['target']
                 return thread
-            with patch.object(app_controller.messagebox, 'askyesno', return_value=True), \
+
+            update = maintenance.WindowsUpdateProgress(
+                'download', 'Security Update', 37, 0, 2, False)
+
+            def run_update(*, on_progress):
+                if error:
+                    raise error
+                on_progress(update)
+
+            with patch('ui.windows_update_progress.WindowsUpdateProgressWindow') as window, \
+                    patch.object(app_controller.messagebox, 'askyesno', return_value=True), \
                     patch.object(app_controller.messagebox, 'showinfo') as show_info, \
                     patch.object(app_controller.messagebox, 'showerror') as show_error, \
                     patch.object(app_controller.threading, 'Thread', side_effect=start_thread), \
-                    patch.object(maintenance, 'run_windows_updates', side_effect=error):
+                    patch.object(maintenance, 'run_windows_updates', side_effect=run_update):
                 controller.run_windows_update_script()
-            (show_info if info else show_error).assert_called_once_with(title, str(error))
-            (show_error if info else show_info).assert_not_called()
+            if error:
+                (show_info if info else show_error).assert_called_once_with(
+                    title, str(error), parent=window.return_value.window)
+                (show_error if info else show_info).assert_not_called()
+            else:
+                window.return_value.show.assert_called_once_with(update)
+                window.return_value.finish.assert_called_once_with('success', '')
+                show_info.assert_not_called()
+                show_error.assert_not_called()
             self.assertFalse(controller._maintenance_running)
 
     def test_exit_failure_timeout_and_success_close_only_owned_handle(self):
@@ -222,7 +262,8 @@ class MaintenanceBoundaryTests(unittest.TestCase):
         script = maintenance.action_script('windows-update')
         self.assertNotIn('Install-Module', script)
         self.assertNotIn('Install-PackageProvider', script)
-        self.assertIn('-IgnoreReboot', script)
+        self.assertIn('RebootRequiredBeforeInstallation', script)
+        self.assertNotIn('Restart-Computer', script)
         self.assertIn("GetFolderPath('ProgramFiles')", script)
 
     def test_windows_update_decline_keeps_the_bench_unchanged(self):

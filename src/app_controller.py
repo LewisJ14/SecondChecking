@@ -1512,31 +1512,47 @@ class AppController:
             "No automatic restart is requested. Save other work first.",
         ):
             return
+        from ui.windows_update_progress import WindowsUpdateProgressWindow
+
+        window = WindowsUpdateProgressWindow(self.root)
+        changes = queue.SimpleQueue()
         self._maintenance_running = True
+
         def worker():
             try:
-                self.update_status("Preparing and running Windows Update...")
                 from services.maintenance import run_windows_updates
-                run_windows_updates()
-                self.root.after(0, lambda: messagebox.showinfo(
-                    "Windows Update",
-                    "Windows Update script has finished.\nCheck Windows Update history for details."
-                ))
+                run_windows_updates(on_progress=lambda progress: changes.put(("progress", progress)))
             except MaintenanceCancelled as err:
-                self.root.after(0, lambda detail=str(err): messagebox.showinfo(
-                    "Windows Update cancelled", detail))
+                changes.put(("cancelled", str(err)))
             except MaintenanceError as err:
-                self.root.after(0, lambda detail=str(err): messagebox.showerror(
-                    "Windows Update", detail))
+                changes.put(("error", str(err)))
             except Exception:
                 log_event("Windows Update failed unexpectedly; successful completion was not confirmed.")
-                self.root.after(0, lambda: messagebox.showerror(
-                    "Windows Update", "Windows Update could not complete. Retry or ask an administrator to check this machine."))
-            finally:
+                changes.put(("error", "Windows Update could not complete. "
+                             "Retry or ask an administrator to check this machine."))
+            else:
+                changes.put(("success", ""))
+
+        def poll_progress():
+            while True:
+                try:
+                    event, data = changes.get_nowait()
+                except queue.Empty:
+                    self.root.after(150, poll_progress)
+                    return
+                if event == "progress":
+                    window.show(data)
+                    continue
                 self._maintenance_running = False
-                self.update_status("")
+                window.finish(event, data)
+                if event == "cancelled":
+                    messagebox.showinfo("Windows Update cancelled", data, parent=window.window)
+                elif event == "error":
+                    messagebox.showerror("Windows Update", data, parent=window.window)
+                return
 
         threading.Thread(target=worker, daemon=True).start()
+        poll_progress()
 
     def update_status(self, message):
         def apply():

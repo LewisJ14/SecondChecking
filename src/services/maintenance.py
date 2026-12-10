@@ -1,10 +1,15 @@
 """Elevate only fixed, confirmed maintenance actions; no service credentials cross UAC."""
 import base64
+from dataclasses import dataclass
+import json
 from pathlib import Path
+import re
+import socket
 import subprocess
 import sys
-import re
 import time
+from typing import Optional
+from uuid import uuid4
 
 from services.runtime import log_diagnostic
 
@@ -29,7 +34,61 @@ WINDOWS_UPDATE_FAILURES = {
     26: ('module_import', 'Windows could not load PSWindowsUpdate. '
                           'Ask an administrator to check the installed module and PowerShell policy.'),
     27: ('update_install', 'Windows Update could not complete. Check Windows Update history for details.'),
+    28: ('update_scan', 'Windows could not check for available updates.'),
+    29: ('update_download', 'Windows could not download the selected updates.'),
 }
+
+
+@dataclass(frozen=True)
+class WindowsUpdateProgress:
+    phase: str
+    title: str
+    percent: Optional[int]
+    completed: int
+    total: Optional[int]
+    reboot: bool
+
+
+class _UpdateProgressReceiver:
+    """Receive bounded status messages over loopback from one maintenance run."""
+
+    def __init__(self, connection, callback):
+        self.connection = connection
+        self.callback = callback
+        self.token = uuid4().hex
+        self.port = connection.getsockname()[1]
+        self.sequence = 0
+
+    def receive(self):
+        for _ in range(32):
+            try:
+                data = self.connection.recv(8192)
+            except OSError:
+                break
+            try:
+                message = json.loads(data.decode('utf-8'))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(message, dict) or message.get('token') != self.token:
+                continue
+            sequence = message.get('sequence')
+            phase = message.get('phase')
+            title = message.get('title')
+            percent = message.get('percent')
+            completed = message.get('completed')
+            total = message.get('total')
+            reboot = message.get('reboot')
+            if (type(sequence) is not int or sequence <= self.sequence
+                    or phase not in ('preparing', 'setup', 'checking', 'download', 'install', 'finished')
+                    or not isinstance(title, str) or len(title) > 1024
+                    or (percent is not None and (type(percent) is not int or not 0 <= percent <= 100))
+                    or type(completed) is not int or completed < 0
+                    or (total is not None and (type(total) is not int or total < completed))
+                    or type(reboot) is not bool):
+                continue
+            self.sequence = sequence
+            self.callback(WindowsUpdateProgress(
+                phase, title, percent, completed, total, reboot))
 
 
 SYSPREP_FAILURES = {
@@ -136,9 +195,12 @@ def windows_update_script():
     return path
 
 
-def action_script(action):
+def action_script(action, progress=None):
     if action == 'windows-update':
         script = windows_update_script().read_text(encoding='utf-8-sig')
+        if progress is not None:
+            script = (f"$scProgressPort = {progress.port:d}\n"
+                      f"$scProgressToken = '{progress.token}'\n" + script)
     elif action == 'sysprep':
         script = SYSPREP_SCRIPT
     else:
@@ -184,10 +246,24 @@ def _shell_execute(script):
         pythoncom.CoUninitialize()
 
 
-def run_elevated(action, timeout=1800):
+def _wait_for_maintenance(handle, timeout, progress):
+    import win32event
+
+    if progress is None:
+        return win32event.WaitForSingleObject(handle, int(timeout * 1000))
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+        result = win32event.WaitForSingleObject(handle, min(250, remaining))
+        progress.receive()
+        if result != win32event.WAIT_TIMEOUT or not remaining:
+            return result
+
+
+def run_elevated(action, timeout=1800, *, progress=None):
     started = time.monotonic()
     log_diagnostic('maintenance.requested', kind=action, timeout_seconds=timeout)
-    script = action_script(action)
+    script = action_script(action, progress)
     try:
         handle = _shell_execute(script)
     except Exception as error:
@@ -202,7 +278,7 @@ def run_elevated(action, timeout=1800):
     try:
         import win32event
         import win32process
-        result = win32event.WaitForSingleObject(handle, int(timeout * 1000))
+        result = _wait_for_maintenance(handle, timeout, progress)
         if result == win32event.WAIT_TIMEOUT:
             log_diagnostic('maintenance.timeout', kind=action, result='error', stage='wait',
                            elapsed_ms=int((time.monotonic() - started) * 1000))
@@ -227,10 +303,17 @@ def run_elevated(action, timeout=1800):
         handle.Close()
 
 
-def run_windows_updates(timeout=1800):
+def run_windows_updates(timeout=1800, *, on_progress=None):
     from services.auth_service import authorize
     authorize('maintenance')
-    run_elevated('windows-update', timeout)
+    if on_progress is None:
+        run_elevated('windows-update', timeout)
+        return
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
+        connection.bind(('127.0.0.1', 0))
+        connection.setblocking(False)
+        progress = _UpdateProgressReceiver(connection, on_progress)
+        run_elevated('windows-update', timeout, progress=progress)
 
 
 def run_sysprep_shutdown(timeout=120):
