@@ -1504,7 +1504,13 @@ class AppController:
         if self._update_busy():
             messagebox.showinfo("Bench busy", "Finish current work and close dialogs before maintenance.")
             return
-        if not messagebox.askyesno("Install Windows updates", "Check for and install Windows updates on this computer?\n\nWindows will request administrator approval for this action. No automatic restart is requested. Save other work first."):
+        if not messagebox.askyesno(
+            "Install Windows updates",
+            "Check for and install Windows updates on this computer?\n\n"
+            "Windows will request administrator approval. The app will download "
+            "PSWindowsUpdate from PowerShell Gallery if it is missing. "
+            "No automatic restart is requested. Save other work first.",
+        ):
             return
         self._maintenance_running = True
         def worker():

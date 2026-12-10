@@ -17,6 +17,21 @@ class MaintenanceCancelled(MaintenanceError):
     """Windows explicitly reported that administrator approval was cancelled."""
 
 
+WINDOWS_UPDATE_FAILURES = {
+    21: ('admin_check', 'Windows administrator approval is required.'),
+    22: ('execution_policy', 'PowerShell policy blocks loading Windows Update support. '
+                             'Ask an administrator to review the policy on this machine.'),
+    23: ('module_download', 'Could not download PSWindowsUpdate from PowerShell Gallery. '
+                            'Check the internet connection and retry.'),
+    24: ('module_integrity', 'The PSWindowsUpdate download failed verification. '
+                             'Retry or upload a bug report if it persists.'),
+    25: ('module_setup', 'Could not prepare PSWindowsUpdate in the machine module directory.'),
+    26: ('module_import', 'Windows could not load PSWindowsUpdate. '
+                          'Ask an administrator to check the installed module and PowerShell policy.'),
+    27: ('update_install', 'Windows Update could not complete. Check Windows Update history for details.'),
+}
+
+
 SYSPREP_FAILURES = {
     11: ('maintenance_lock_create', 'Windows could not prepare the maintenance lock.'),
     12: ('maintenance_lock_acquire', 'Another maintenance action is running. Wait for it to finish before retrying.'),
@@ -35,48 +50,6 @@ def _powershell_executable():
     import win32api
     return Path(win32api.GetSystemDirectory()) / 'WindowsPowerShell/v1.0/powershell.exe'
 
-
-def check_windows_update_requirements():
-    """Read machine module availability without elevation or installation."""
-    script = r'''
-$ErrorActionPreference = 'Stop'
-$machineModules = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell\Modules'
-$systemModules = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\Modules'
-$env:PSModulePath = "$machineModules;$systemModules"
-$module = Get-Module -ListAvailable PSWindowsUpdate | Where-Object {
-    $_.ModuleBase.StartsWith($machineModules + '\', [StringComparison]::OrdinalIgnoreCase)
-} | Select-Object -First 1
-if (-not $module) {
-    'SC_UPDATE_MODULE_MISSING'
-} elseif ((Get-ExecutionPolicy) -eq 'Restricted') {
-    'SC_UPDATE_POLICY_RESTRICTED'
-} else {
-    'SC_UPDATE_MODULE_READY'
-}
-'''
-    encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
-    try:
-        result = subprocess.run(
-            [str(_powershell_executable()), '-NoProfile', '-NonInteractive',
-             '-EncodedCommand', encoded], capture_output=True, text=True,
-            timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except (OSError, subprocess.SubprocessError):
-        raise MaintenanceError(
-            'Could not check Windows Update requirements. Retry or ask an administrator to check this machine.') from None
-    status = result.stdout.strip()
-    if result.returncode == 0 and status == 'SC_UPDATE_POLICY_RESTRICTED':
-        raise MaintenanceError(
-            'Windows Update support is installed, but PowerShell policy blocks loading it. '
-            'Ask an administrator to review this machine\'s PowerShell execution policy, then retry. '
-            'The app has not changed the policy or started maintenance.')
-    if result.returncode == 0 and status == 'SC_UPDATE_MODULE_MISSING':
-        raise MaintenanceError(
-            'Windows Update support is not installed on this machine. '
-            'Ask an administrator to provision PSWindowsUpdate in the machine module directory, then retry. '
-            'No administrator approval was requested and no updates were installed.')
-    if result.returncode != 0 or status != 'SC_UPDATE_MODULE_READY':
-        raise MaintenanceError(
-            'Could not check Windows Update requirements. Retry or ask an administrator to check this machine.')
 
 SYSPREP_SCRIPT = r'''
 $ErrorActionPreference = 'Stop'
@@ -236,18 +209,20 @@ def run_elevated(action, timeout=1800):
             raise MaintenanceError('Maintenance exceeded its time limit; its outcome is unconfirmed. '
                                'It may still be running. Check Windows before retrying.')
         code = win32process.GetExitCodeProcess(handle) if result == win32event.WAIT_OBJECT_0 else None
+        failures = SYSPREP_FAILURES if action == 'sysprep' else WINDOWS_UPDATE_FAILURES
+        stage, message = failures.get(code, ('wait', None))
         log_diagnostic('maintenance.finished', kind=action,
                        result='error' if code != 0 else 'success', exit_code=code,
-                       stage=(SYSPREP_FAILURES.get(code, ('wait', ''))[0]
-                              if action == 'sysprep' else 'wait'),
+                       stage=stage,
                        elapsed_ms=int((time.monotonic() - started) * 1000))
         if result != win32event.WAIT_OBJECT_0 or code != 0:
+            if message:
+                if action == 'sysprep':
+                    message += ' Upload a bug report if it persists.'
+                raise MaintenanceError(message)
             if action == 'sysprep':
-                if code in SYSPREP_FAILURES:
-                    raise MaintenanceError(SYSPREP_FAILURES[code][1] +
-                                           ' Upload a bug report if it persists.')
                 raise MaintenanceError('Sysprep failed. Upload a bug report to include its Windows error codes.')
-            raise MaintenanceError('Maintenance failed. Check Windows history, permissions and required machine modules.')
+            raise MaintenanceError('Maintenance failed. Upload a bug report to include its Windows error codes.')
     finally:
         handle.Close()
 
@@ -255,7 +230,6 @@ def run_elevated(action, timeout=1800):
 def run_windows_updates(timeout=1800):
     from services.auth_service import authorize
     authorize('maintenance')
-    check_windows_update_requirements()
     run_elevated('windows-update', timeout)
 
 

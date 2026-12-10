@@ -136,11 +136,9 @@ class PackagedMaintenanceTests(unittest.TestCase):
     def test_maintenance_requires_service_authorization_and_scoped_elevation(self):
         from services import auth_service
         with patch.object(auth_service, "authorize") as authorize, \
-                patch.object(maintenance, "check_windows_update_requirements") as requirements, \
                 patch.object(maintenance, "run_elevated") as run:
             maintenance.run_windows_updates()
             authorize.assert_called_once_with("maintenance")
-            requirements.assert_called_once_with()
             run.assert_called_once_with("windows-update", 1800)
         with patch.object(auth_service, "authorize", side_effect=RuntimeError("locked")), \
                 patch.object(maintenance, "run_elevated") as run:

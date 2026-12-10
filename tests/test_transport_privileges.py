@@ -121,71 +121,37 @@ class MaintenanceBoundaryTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, maintenance.MaintenanceCancelled)
         self.assertNotIn('private detail', str(caught.exception))
 
-    def test_missing_module_stops_before_uac(self):
+    def test_authorized_update_runs_fixed_elevated_action(self):
         with patch.object(auth_service, 'authorize') as authorize, \
-                patch.object(maintenance.subprocess, 'run', return_value=Mock(
-                    returncode=0, stdout='SC_UPDATE_MODULE_MISSING\n')) as probe, \
-                patch.object(maintenance, '_shell_execute') as elevate:
-            with self.assertRaisesRegex(maintenance.MaintenanceError, 'provision PSWindowsUpdate'):
-                maintenance.run_windows_updates()
-        authorize.assert_called_once_with('maintenance')
-        elevate.assert_not_called()
-        options = probe.call_args.kwargs
-        self.assertEqual(options['timeout'], 15)
-        command = base64.b64decode(probe.call_args.args[0][-1]).decode('utf-16-le')
-        self.assertIn("GetFolderPath('ProgramFiles')", command)
-        self.assertIn('Get-Module -ListAvailable', command)
-        self.assertNotIn('Install-Module', command)
-        self.assertNotIn('Get-WindowsUpdate', command)
-
-    def test_restricted_policy_stops_before_elevation_without_changing_policy(self):
-        with patch.object(auth_service, 'authorize') as authorize, \
-                patch.object(maintenance.subprocess, 'run', return_value=Mock(
-                    returncode=0, stdout='SC_UPDATE_POLICY_RESTRICTED\n')) as probe, \
-                patch.object(maintenance, '_shell_execute') as elevate:
-            with self.assertRaisesRegex(maintenance.MaintenanceError, 'policy blocks loading') as caught:
-                maintenance.run_windows_updates()
-        authorize.assert_called_once_with('maintenance')
-        elevate.assert_not_called()
-        self.assertIn('has not changed the policy', str(caught.exception))
-        command = base64.b64decode(probe.call_args.args[0][-1]).decode('utf-16-le')
-        self.assertIn('Get-ExecutionPolicy', command)
-        self.assertNotIn('Set-ExecutionPolicy', command)
-        self.assertNotIn('-ExecutionPolicy', probe.call_args.args[0])
-        self.assertNotIn('Import-Module', command)
-
-    def test_ready_module_continues_to_fixed_elevated_action(self):
-        with patch.object(auth_service, 'authorize'), \
-                patch.object(maintenance.subprocess, 'run', return_value=Mock(
-                    returncode=0, stdout='SC_UPDATE_MODULE_READY\n')), \
                 patch.object(maintenance, 'run_elevated') as elevate:
             maintenance.run_windows_updates(timeout=42)
+        authorize.assert_called_once_with('maintenance')
         elevate.assert_called_once_with('windows-update', 42)
 
-    def test_unknown_or_timed_out_preflight_does_not_elevate(self):
-        for outcome in (Mock(returncode=0, stdout=''),
-                        Mock(returncode=0, stdout='private unexpected output'),
-                        Mock(returncode=1, stdout='SC_UPDATE_MODULE_READY'),
-                        Mock(returncode=1, stdout='SC_UPDATE_POLICY_RESTRICTED'),
-                        subprocess.TimeoutExpired('probe', 15)):
-            with patch.object(auth_service, 'authorize'), \
-                    patch.object(maintenance.subprocess, 'run') as probe, \
-                    patch.object(maintenance, '_shell_execute') as elevate:
-                if isinstance(outcome, Exception):
-                    probe.side_effect = outcome
-                else:
-                    probe.return_value = outcome
-                with self.assertRaisesRegex(maintenance.MaintenanceError, 'Could not check') as caught:
-                    maintenance.run_windows_updates()
-                self.assertNotIn('private', str(caught.exception))
-                elevate.assert_not_called()
+    def test_windows_update_reports_specific_elevated_failure_stages(self):
+        import win32event
+        import win32process
 
-    def test_denied_authorization_does_not_run_preflight(self):
-        with patch.object(auth_service, 'authorize', side_effect=RuntimeError('locked')), \
-                patch.object(maintenance.subprocess, 'run') as probe:
-            with self.assertRaisesRegex(RuntimeError, 'locked'):
-                maintenance.run_windows_updates()
-        probe.assert_not_called()
+        for code, stage, message in (
+            (22, 'execution_policy', 'policy blocks loading'),
+            (23, 'module_download', 'Could not download'),
+            (24, 'module_integrity', 'failed verification'),
+            (25, 'module_setup', 'machine module directory'),
+            (26, 'module_import', 'could not load'),
+            (27, 'update_install', 'could not complete'),
+        ):
+            with self.subTest(stage=stage):
+                handle = Mock()
+                with patch.object(maintenance, '_shell_execute', return_value=handle), \
+                        patch.object(win32event, 'WaitForSingleObject', return_value=win32event.WAIT_OBJECT_0), \
+                        patch.object(win32process, 'GetExitCodeProcess', return_value=code), \
+                        patch.object(maintenance, 'log_diagnostic') as log:
+                    with self.assertRaisesRegex(maintenance.MaintenanceError, message):
+                        maintenance.run_elevated('windows-update')
+                self.assertEqual(log.call_args.args, ('maintenance.finished',))
+                self.assertEqual(log.call_args.kwargs['stage'], stage)
+                self.assertEqual(log.call_args.kwargs['exit_code'], code)
+                handle.Close.assert_called_once()
 
     def test_gui_expected_outcomes_are_clear_and_reset_busy_state(self):
         with patch.dict(sys.modules, {'wmi': Mock()}):
@@ -193,7 +159,7 @@ class MaintenanceBoundaryTests(unittest.TestCase):
         for error, title, info in (
             (maintenance.MaintenanceCancelled('Administrator approval was cancelled.'),
              'Windows Update cancelled', True),
-            (maintenance.MaintenanceError('Ask an administrator to provision PSWindowsUpdate.'),
+            (maintenance.MaintenanceError('Could not download PSWindowsUpdate.'),
              'Windows Update', False),
         ):
             controller = app_controller.AppController.__new__(app_controller.AppController)
